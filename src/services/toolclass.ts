@@ -5,11 +5,75 @@ import { RoutesService } from "./RoutesService.js";
 
 dotenv.config();
 
+const GEOCODE_V4_API_BASE = "https://geocode.googleapis.com/v4";
+
 interface GeocodeResult {
   lat: number;
   lng: number;
   formatted_address?: string;
   place_id?: string;
+}
+
+interface GeocodeAddressComponent {
+  long_name: string;
+  short_name: string;
+  types: string[];
+}
+
+interface GeocodeV4AddressComponent {
+  longText?: string;
+  shortText?: string;
+  types?: string[];
+  languageCode?: string;
+}
+
+interface GeocodeV4Result {
+  place?: string;
+  placeId?: string;
+  location?: {
+    latitude?: number;
+    longitude?: number;
+  };
+  formattedAddress?: string;
+  addressComponents?: GeocodeV4AddressComponent[];
+}
+
+interface GeocodeV4Response {
+  results?: GeocodeV4Result[];
+}
+
+function isLegacyGeocodingDenied(error: unknown): boolean {
+  const err = error as { response?: { status?: number; data?: { status?: string } } } | null | undefined;
+  return err?.response?.status === 403 || err?.response?.data?.status === "REQUEST_DENIED";
+}
+
+function extractV4PlaceId(result: GeocodeV4Result): string {
+  if (result.placeId) {
+    return result.placeId;
+  }
+  if (result.place?.startsWith("places/")) {
+    return result.place.slice("places/".length);
+  }
+  return "";
+}
+
+async function parseGeocodeV4Error(response: Response): Promise<Error> {
+  const errorData = (await response.json().catch(() => ({}))) as {
+    error?: { message?: string; status?: string };
+  };
+  const apiMessage = errorData?.error?.message;
+
+  if (response.status === 403) {
+    return new Error(
+      apiMessage
+        ? `API key invalid or required API not enabled (${apiMessage}). Check: console.cloud.google.com → APIs & Services → Enable the relevant API (Places, Geocoding, etc.)`
+        : "API key invalid or required API not enabled. Check: console.cloud.google.com → APIs & Services → Enable the relevant API (Places, Geocoding, etc.)"
+    );
+  }
+  if (response.status === 429) {
+    return new Error("API quota exceeded. Wait and retry, or check quota at console.cloud.google.com → Quotas");
+  }
+  return new Error(apiMessage || `HTTP ${response.status}`);
 }
 
 /**
@@ -53,6 +117,7 @@ export class GoogleMapsTools {
   private client: Client;
   private readonly defaultLanguage: Language = Language.en;
   private apiKey: string;
+  private useGeocodingV4 = false;
 
   constructor(apiKey?: string) {
     this.client = new Client({});
@@ -63,29 +128,78 @@ export class GoogleMapsTools {
     }
   }
 
+  private async geocodeAddressV4(address: string): Promise<GeocodeResult> {
+    const url = new URL(`${GEOCODE_V4_API_BASE}/geocode/address`);
+    url.searchParams.set("addressQuery", address);
+    url.searchParams.set("languageCode", this.defaultLanguage);
+
+    const response = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        "X-Goog-Api-Key": this.apiKey,
+      },
+    });
+
+    if (!response.ok) {
+      throw await parseGeocodeV4Error(response);
+    }
+
+    this.useGeocodingV4 = true;
+
+    const data = (await response.json()) as GeocodeV4Response;
+    const results = data.results ?? [];
+    if (results.length === 0) {
+      throw new Error(`No location found for address: "${address}"`);
+    }
+
+    const result = results[0];
+    if (result.location === undefined) {
+      throw new Error(`No location coordinates found for address: "${address}"`);
+    }
+
+    return {
+      lat: result.location.latitude ?? 0,
+      lng: result.location.longitude ?? 0,
+      formatted_address: result.formattedAddress || "",
+      place_id: extractV4PlaceId(result),
+    };
+  }
+
   private async geocodeAddress(address: string): Promise<GeocodeResult> {
     try {
-      const response = await this.client.geocode({
-        params: {
-          address: address,
-          key: this.apiKey,
-          language: this.defaultLanguage,
-        },
-      });
-
-      if (response.data.results.length === 0) {
-        throw new Error(`No location found for address: "${address}"`);
+      if (this.useGeocodingV4) {
+        return await this.geocodeAddressV4(address);
       }
 
-      const result = response.data.results[0];
-      const location = result.geometry.location;
-      return {
-        lat: location.lat,
-        lng: location.lng,
-        formatted_address: result.formatted_address,
-        place_id: result.place_id,
-      };
-    } catch (error: any) {
+      try {
+        const response = await this.client.geocode({
+          params: {
+            address: address,
+            key: this.apiKey,
+            language: this.defaultLanguage,
+          },
+        });
+
+        if (response.data.results.length === 0) {
+          throw new Error(`No location found for address: "${address}"`);
+        }
+
+        const result = response.data.results[0];
+        const location = result.geometry.location;
+        return {
+          lat: location.lat,
+          lng: location.lng,
+          formatted_address: result.formatted_address,
+          place_id: result.place_id,
+        };
+      } catch (legacyError: unknown) {
+        if (!isLegacyGeocodingDenied(legacyError)) {
+          throw legacyError;
+        }
+        Logger.log("Legacy Geocoding API returned 403/REQUEST_DENIED; falling back to Geocoding API v4");
+        return await this.geocodeAddressV4(address);
+      }
+    } catch (error: unknown) {
       Logger.error("Error in geocodeAddress:", error);
       throw new Error(`Failed to geocode address "${address}": ${extractErrorMessage(error)}`);
     }
@@ -120,10 +234,57 @@ export class GoogleMapsTools {
         formatted_address: result.formatted_address || "",
         place_id: result.place_id || "",
       };
-    } catch (error: any) {
+    } catch (error: unknown) {
       Logger.error("Error in geocode:", error);
+      if (error instanceof Error && error.message.startsWith(`Failed to geocode address "${address}":`)) {
+        throw error;
+      }
       throw new Error(`Failed to geocode address "${address}": ${extractErrorMessage(error)}`);
     }
+  }
+
+  private async reverseGeocodeV4(
+    latitude: number,
+    longitude: number
+  ): Promise<{
+    formatted_address: string;
+    place_id: string;
+    address_components: GeocodeAddressComponent[];
+  }> {
+    const url = new URL(`${GEOCODE_V4_API_BASE}/geocode/location`);
+    url.searchParams.set("location.latitude", String(latitude));
+    url.searchParams.set("location.longitude", String(longitude));
+    url.searchParams.set("languageCode", this.defaultLanguage);
+
+    const response = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        "X-Goog-Api-Key": this.apiKey,
+      },
+    });
+
+    if (!response.ok) {
+      throw await parseGeocodeV4Error(response);
+    }
+
+    this.useGeocodingV4 = true;
+
+    const data = (await response.json()) as GeocodeV4Response;
+    const results = data.results ?? [];
+    if (results.length === 0) {
+      throw new Error(`No address found for coordinates: (${latitude}, ${longitude})`);
+    }
+
+    const result = results[0];
+    return {
+      formatted_address: result.formattedAddress || "",
+      place_id: extractV4PlaceId(result),
+      address_components: (result.addressComponents ?? []).map((component) => ({
+        long_name: component.longText || "",
+        short_name: component.shortText || "",
+        types: component.types ?? [],
+      })),
+    };
   }
 
   async reverseGeocode(
@@ -132,28 +293,40 @@ export class GoogleMapsTools {
   ): Promise<{
     formatted_address: string;
     place_id: string;
-    address_components: any[];
+    address_components: GeocodeAddressComponent[];
   }> {
     try {
-      const response = await this.client.reverseGeocode({
-        params: {
-          latlng: { lat: latitude, lng: longitude },
-          language: this.defaultLanguage,
-          key: this.apiKey,
-        },
-      });
-
-      if (response.data.results.length === 0) {
-        throw new Error(`No address found for coordinates: (${latitude}, ${longitude})`);
+      if (this.useGeocodingV4) {
+        return await this.reverseGeocodeV4(latitude, longitude);
       }
 
-      const result = response.data.results[0];
-      return {
-        formatted_address: result.formatted_address,
-        place_id: result.place_id,
-        address_components: result.address_components,
-      };
-    } catch (error: any) {
+      try {
+        const response = await this.client.reverseGeocode({
+          params: {
+            latlng: { lat: latitude, lng: longitude },
+            language: this.defaultLanguage,
+            key: this.apiKey,
+          },
+        });
+
+        if (response.data.results.length === 0) {
+          throw new Error(`No address found for coordinates: (${latitude}, ${longitude})`);
+        }
+
+        const result = response.data.results[0];
+        return {
+          formatted_address: result.formatted_address,
+          place_id: result.place_id,
+          address_components: result.address_components,
+        };
+      } catch (legacyError: unknown) {
+        if (!isLegacyGeocodingDenied(legacyError)) {
+          throw legacyError;
+        }
+        Logger.log("Legacy Reverse Geocoding API returned 403/REQUEST_DENIED; falling back to Geocoding API v4");
+        return await this.reverseGeocodeV4(latitude, longitude);
+      }
+    } catch (error: unknown) {
       Logger.error("Error in reverseGeocode:", error);
       throw new Error(
         `Failed to reverse geocode coordinates (${latitude}, ${longitude}): ${extractErrorMessage(error)}`
